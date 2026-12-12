@@ -8,7 +8,7 @@ ci:
 	editorconfig-checker
 	yamllint .
 	npx markdownlint-cli2 "**/*.{md,markdown}"
-	go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+	go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 
 release:
 	@echo "Creating release $(RELEASE_TAG)"
