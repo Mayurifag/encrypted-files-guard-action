@@ -2,15 +2,8 @@
 extends: default
 
 rules:
-  line-length: disable
-  truthy:
-    allowed-values: ['true', 'false', 'yes', 'no']
-  comments:
-    min-spaces-from-content: 1
-  comments-indentation: false
-  braces:
-    min-spaces-inside: 0
-    max-spaces-inside: 1
+  line-length:
+    max: 120
   octal-values:
     forbid-implicit-octal: true
     forbid-explicit-octal: true

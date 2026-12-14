@@ -1,12 +1,8 @@
 {
   "config": {
     "MD013": {
-      "line_length": 1200000
-    }
+      "line_length": 120,
+    },
   },
-  "fix": true,
-  "globs": [
-    "**/*.{md,markdown}"
-  ],
-  "noBanner": true
+  "noBanner": true,
 }

@@ -3,7 +3,8 @@ RELEASE_REMOTE ?= origin
 
 .PHONY: ci release
 ci:
-	bash -n check-encrypted-files test_check_encrypted_files.sh
+	bash -n check-encrypted-files
+	bash -n test_check_encrypted_files.sh
 	bash test_check_encrypted_files.sh
 	editorconfig-checker
 	yamllint .
