@@ -1,245 +1,114 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-script="$script_dir/check-encrypted-files"
+script="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)/check-encrypted-files"
 tmp_root="$(mktemp -d)"
-failures=0
-output=""
-status=0
-
 trap 'rm -rf "$tmp_root"' EXIT
-
-make_repo() {
-  local repo="$tmp_root/$1"
-
-  mkdir -p "$repo"
-  git -C "$repo" init -q
-  printf '%s\n' "$repo"
-}
-
-write_file() {
-  local path="$1/$2"
-
-  mkdir -p "$(dirname -- "$path")"
-  printf '%s' "$3" >"$path"
-}
-
-write_git_crypt_file() {
-  local path="$1/$2"
-
-  mkdir -p "$(dirname -- "$path")"
-  printf '\0GITCRYPT\0encrypted-payload' >"$path"
-}
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 
 run_guard() {
-  set +e
-  output="$(cd "$1" && bash "$script" 2>&1)"
-  status=$?
-  set -e
+  local status=0
+  output="$(bash "$script" 2>&1)" || status=$?
+  if ((status != $1)) || [[ "$output" == *SENSITIVE* ]]; then
+    printf 'not ok - %s (status %s or unsafe diagnostic)\n' "$2" "$status" >&2
+    exit 1
+  fi
+  printf 'ok - %s\n' "$2"
 }
 
-pass() {
-  printf 'ok - %s\n' "$1"
-}
-
-fail() {
-  printf 'not ok - %s\n%s\n' "$1" "$2" >&2
-  failures=$((failures + 1))
-}
-
-expect_success() {
-  if ((status == 0)) && [[ "$output" == *"Encrypted file guard passed."* ]]; then
-    pass "$1"
-  else
-    fail "$1" "$output"
+expect() {
+  if [[ "$output" != *"$1"* ]]; then
+    printf 'not ok - missing diagnostic: %s\n' "$1" >&2
+    exit 1
   fi
 }
 
-expect_failure() {
-  if ((status == 1)) && [[ "$output" == *"$2"* ]]; then
-    pass "$1"
-  else
-    fail "$1" "$output"
-  fi
-}
+cd "$tmp_root"
+run_guard 2 "outside a Git repository"
+expect "not a git repository"
+git init -q
+mkdir -p config
+printf '%s\n' '*.secret filter=git-crypt' 'wrapped.ejson filter=git-crypt' '*.team filter=git-crypt-team' >.gitattributes
+printf '\0GITCRYPT\0encrypted-payload' >token.secret
+cp token.secret wrapped.ejson
+valid='{"_public_key":"public","service":{"token":"EJ[1:encrypted]"},"list":["EJ[2:encrypted]",false,null,3]}'
+printf '%s' "$valid" >config/production.ejson
+python3 -I - <<'PY' >v2.ejson
+import base64
+import hashlib
+import json
 
-expect_failure_without_secret() {
-  if ((status == 1)) && [[ "$output" == *"$2"* ]] && [[ "$output" != *"$3"* ]]; then
-    pass "$1"
-  else
-    fail "$1" "$output"
-  fi
-}
+encapsulation = bytes(1665)
+sid = hashlib.sha384(encapsulation).hexdigest()[:32]
+print(json.dumps({
+    "_public_key": "v2:public",
+    f"_ejson_v2_session_{sid}": base64.b64encode(encapsulation).decode(),
+    "token": f"EJ[2:{sid}:0:encrypted]",
+}))
+PY
+git add -A
+printf 'SENSITIVE' >untracked.ejson
+printf 'SENSITIVE' >token.secret
+rm wrapped.ejson
+cd config
+run_guard 0 "check staged files from a subdirectory even after unlocking or removing working copies"
+expect "Encrypted file guard passed."
+cd ..
+rm untracked.ejson
+git checkout-index -f token.secret wrapped.ejson
+missing="$(printf 'absent' | git hash-object --stdin)"
+git update-index --cacheinfo "100644,$missing,.gitattributes"
+run_guard 2 "fail closed when Git silently ignores missing attribute blobs"
+expect "could not read indexed blob"
+git add .gitattributes
 
-test_encrypted_files_pass() {
-  local repo
+printf 'SENSITIVE' >"a leak.secret"
+printf 'SENSITIVE' >$'odd\tname\n##[warning].team'
+printf '{"_public_key":"public","password":"SENSITIVE"}' >plaintext.ejson
+printf '{"_public_key":"v2:public","_ejson_v2_session_00000000000000000000000000000000":"SENSITIVE","token":"EJ[2:encrypted]"}' >invalid-session.ejson
+printf '{"_public_key":"public","token":"EJ[1:SENSITIVE","other":"EJ[1:encrypted]SENSITIVE"}' >marker.ejson
+printf '{"_public_key":"public","_private_key":"SENSITIVE","token":"EJ[1:encrypted]"}' >private.ejson
+printf '{"_public_key":"public","items":[{"_private_key":null,"_public_key":"SENSITIVE","a.b":"SENSITIVE"}]}' >nested.ejson
+printf '{"password":"EJ[1:encrypted]"}' >missing.ejson
+printf '{"_public_key":"public","list":[]}' >empty-values.ejson
+printf '["EJ[1:encrypted]"]' >array.ejson
+printf 'SENSITIVE\0binary' >binary.ejson
+: >empty.ejson
+printf ' \n\t' >whitespace.ejson
+printf '%s\n%s' "$valid" "$valid" >multiple.ejson
+printf '{"_public_key":"public","a":{"k":"SENSITIVE","k":"EJ[1:encrypted]"}}' >duplicate.ejson
+printf '{"_public_key":"public","token":"EJ[1:encrypted]","num":NaN}' >number.ejson
+ln -s config/production.ejson link.ejson
+git add -A
+: >.gitattributes
+cp token.secret "a leak.secret"
+printf '%s' "$valid" >plaintext.ejson
+run_guard 1 "report all invalid tracked files without printing values"
+expect "a leak.secret: missing git-crypt encrypted file header"
+expect '"odd\tname\n#\u0023[warning].team": missing git-crypt encrypted file header'
+expect 'plaintext.ejson: plaintext string at $.password'
+expect 'invalid-session.ejson: plaintext string at $._ejson_v2_session_'
+expect 'marker.ejson: plaintext string at $.token'
+expect 'marker.ejson: plaintext string at $.other'
+expect 'private.ejson: contains _private_key at $._private_key'
+expect 'nested.ejson: contains _private_key at $.items[0]._private_key'
+expect 'nested.ejson: plaintext string at $.items[0]._public_key'
+expect 'nested.ejson: plaintext string at $.items[0]["a.b"]'
+expect "missing.ejson: missing valid _public_key"
+expect "empty-values.ejson: contains no encrypted EJSON values"
+expect "array.ejson: top-level value is not an object"
+for name in binary empty whitespace multiple duplicate number; do
+  expect "$name.ejson: invalid JSON"
+done
+expect "link.ejson: not a regular file"
 
-  repo="$(make_repo encrypted-files-pass)"
-  write_file "$repo" ".gitattributes" 'secrets/* filter=git-crypt diff=git-crypt'
-  write_git_crypt_file "$repo" "secrets/token.txt"
-  write_file "$repo" "config/production.ejson" '{"_public_key":"public","password":"EJ[1:encrypted]"}'
-  git -C "$repo" add -A
-  run_guard "$repo"
-  expect_success "encrypted git-crypt and ejson files pass"
-}
+printf '\0*.secret filter=git-crypt\n' >.gitattributes
+git add .gitattributes
+run_guard 1 "reject binary attributes that Git silently ignores"
+expect ".gitattributes: invalid binary Git attributes"
 
-test_plaintext_git_crypt_fails() {
-  local repo
-  local secret_value="plaintext secret"
-
-  repo="$(make_repo plaintext-git-crypt-fails)"
-  write_file "$repo" ".gitattributes" 'secrets/* filter=git-crypt diff=git-crypt'
-  write_file "$repo" "secrets/token.txt" "$secret_value"
-  git -C "$repo" add -A
-  run_guard "$repo"
-  expect_failure_without_secret "plaintext git-crypt file fails" "secrets/token.txt: missing git-crypt encrypted file header" "$secret_value"
-}
-
-test_plaintext_ejson_fails() {
-  local repo
-  local secret_value="very-secret-password"
-
-  repo="$(make_repo plaintext-ejson-fails)"
-  write_file "$repo" "secrets.ejson" "{\"_public_key\":\"public\",\"password\":\"$secret_value\"}"
-  git -C "$repo" add -A
-  run_guard "$repo"
-  expect_failure_without_secret "plaintext ejson fails" "secrets.ejson: plaintext string at $.password" "$secret_value"
-}
-
-test_private_key_fails() {
-  local repo
-  local secret_value="raw-secret-material"
-
-  repo="$(make_repo private-key-fails)"
-  write_file "$repo" "secrets.ejson" "{\"_public_key\":\"public\",\"_private_key\":\"$secret_value\",\"password\":\"EJ[1:encrypted]\"}"
-  git -C "$repo" add -A
-  run_guard "$repo"
-  expect_failure_without_secret "private key fails" "secrets.ejson: contains _private_key at $._private_key" "$secret_value"
-}
-
-test_nested_public_key_fails() {
-  local repo
-  local secret_value="nested-public-key-value"
-
-  repo="$(make_repo nested-public-key-fails)"
-  write_file "$repo" "secrets.ejson" "{\"_public_key\":\"public\",\"nested\":{\"_public_key\":\"$secret_value\"},\"password\":\"EJ[1:encrypted]\"}"
-  git -C "$repo" add -A
-  run_guard "$repo"
-  expect_failure_without_secret "nested public key fails" "secrets.ejson: plaintext string at $.nested._public_key" "$secret_value"
-}
-
-test_git_crypt_wrapped_ejson_passes() {
-  local repo
-
-  repo="$(make_repo git-crypt-wrapped-ejson-passes)"
-  write_file "$repo" ".gitattributes" '*.ejson filter=git-crypt diff=git-crypt'
-  write_git_crypt_file "$repo" "secrets.ejson"
-  git -C "$repo" add -A
-  run_guard "$repo"
-  expect_success "git-crypt wrapped ejson passes"
-}
-
-test_git_crypt_multiple_failures() {
-  local repo
-
-  repo="$(make_repo multiple-git-crypt-failures)"
-  write_file "$repo" ".gitattributes" '*.secret filter=git-crypt diff=git-crypt'
-  write_git_crypt_file "$repo" "shared.secret"
-  write_file "$repo" "leak.secret" "plaintext secret"
-  write_file "$repo" "app/config.ejson" '{"_public_key":"public","password":"not-encrypted"}'
-  git -C "$repo" add -A
-  run_guard "$repo"
-  expect_failure "multiple tracked failures fail" "leak.secret: missing git-crypt encrypted file header"
-  expect_failure "multiple tracked failures report plaintext ejson" "app/config.ejson: plaintext string at $.password"
-}
-
-test_ejson_without_public_key() {
-  local repo
-
-  repo="$(make_repo ejson-missing-public-key)"
-  write_file "$repo" "secrets.ejson" '{"password":"EJ[1:encrypted]"}'
-  git -C "$repo" add -A
-  run_guard "$repo"
-  expect_failure "missing ejson public key fails" "secrets.ejson: missing valid _public_key"
-}
-
-test_ejson_empty_file_fails() {
-  local repo
-
-  repo="$(make_repo ejson-empty-fails)"
-  write_file "$repo" "empty.ejson" ''
-  git -C "$repo" add -A
-  run_guard "$repo"
-  expect_failure "empty ejson fails" "empty.ejson: invalid JSON"
-}
-
-test_ejson_non_object_fails() {
-  local repo
-
-  repo="$(make_repo ejson-non-object-fails)"
-  write_file "$repo" "array.ejson" '["EJ[1:encrypted]","EJ[2:encrypted]"]'
-  git -C "$repo" add -A
-  run_guard "$repo"
-  expect_failure "non-object ejson fails" "array.ejson: top-level value is not an object"
-}
-
-test_ejson_nested_private_key_fails() {
-  local repo
-
-  repo="$(make_repo ejson-nested-private-key-fails)"
-  write_file "$repo" "secrets.ejson" '{"_public_key":"public","nested":{"_private_key":"topsecret"},"password":"EJ[1:encrypted]"}'
-  git -C "$repo" add -A
-  run_guard "$repo"
-  expect_failure "nested private key fails" 'secrets.ejson: contains _private_key at $.nested._private_key'
-}
-
-test_untracked_ejson_is_ignored() {
-  local repo
-
-  repo="$(make_repo untracked-ejson-ignored)"
-  write_file "$repo" "tracked.ejson" '{"_public_key":"public","password":"EJ[1:encrypted]"}'
-  write_file "$repo" "temp/leaked.ejson" "not-encrypted"
-  git -C "$repo" add tracked.ejson
-  run_guard "$repo"
-  expect_success "untracked plaintext ejson is ignored"
-}
-
-test_ejson_only_encrypted_values_passes() {
-  local repo
-
-  repo="$(make_repo ejson-only-encrypted-values-passes)"
-  write_file "$repo" "secrets.ejson" '{"_public_key":"public","service":{"token":"EJ[1:encrypted]"},"list":["EJ[2:encrypted]","EJ[3:encrypted]"]}'
-  git -C "$repo" add -A
-  run_guard "$repo"
-  expect_success "ejson with nested encrypted values passes"
-}
-
-test_unreadable_ejson_fails_if_invalid() {
-  local repo
-
-  repo="$(make_repo ejson-binary-looks-valid-fail)"
-  write_file "$repo" "secrets.ejson" $'not-json\x00binary'
-  git -C "$repo" add -A
-  run_guard "$repo"
-  expect_failure "binary ejson fails" "secrets.ejson: invalid JSON"
-}
-
-test_encrypted_files_pass
-test_plaintext_git_crypt_fails
-test_plaintext_ejson_fails
-test_private_key_fails
-test_nested_public_key_fails
-test_git_crypt_wrapped_ejson_passes
-test_git_crypt_multiple_failures
-test_ejson_without_public_key
-test_ejson_empty_file_fails
-test_ejson_non_object_fails
-test_ejson_nested_private_key_fails
-test_untracked_ejson_is_ignored
-test_ejson_only_encrypted_values_passes
-test_unreadable_ejson_fails_if_invalid
-
-if ((failures > 0)); then
-  exit 1
-fi
+printf '*.secret filter=git-crypt SENSITIVE!\n' >.gitattributes
+git add .gitattributes 2>/dev/null
+run_guard 2 "Git attribute errors are reported without printing their contents"
+expect "could not check Git attributes"
