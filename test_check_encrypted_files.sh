@@ -28,6 +28,9 @@ cd "$tmp_root"
 run_guard 2 "outside a Git repository"
 expect "not a git repository"
 git init -q
+mkdir project
+cd project
+git init -q
 mkdir -p config
 printf '%s\n' '*.secret filter=git-crypt' 'wrapped.ejson filter=git-crypt' '*.team filter=git-crypt-team' >.gitattributes
 printf '\0GITCRYPT\0encrypted-payload' >token.secret
@@ -84,6 +87,11 @@ git add -A
 : >.gitattributes
 cp token.secret "a leak.secret"
 printf '%s' "$valid" >plaintext.ejson
+cd config
+GIT_DIR=../.git GIT_WORK_TREE=.. run_guard 1 "relative Git paths select the inner repository from a subdirectory"
+expect "a leak.secret: missing git-crypt encrypted file header"
+expect 'plaintext.ejson: plaintext string at $.password'
+cd ..
 run_guard 1 "report all invalid tracked files without printing values"
 expect "a leak.secret: missing git-crypt encrypted file header"
 expect '"odd\tname\n#\u0023[warning].team": missing git-crypt encrypted file header'

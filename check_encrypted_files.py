@@ -109,14 +109,20 @@ def git(args, error, data=None):
 
 
 def tracked_files():
-    root = git(["rev-parse", "--show-toplevel"], "not a git repository")
-    os.chdir(root.removesuffix(b"\n"))
-    tracked = git(["ls-files", "--stage", "-z"], "could not list tracked files")
+    root = git(["rev-parse", "--show-cdup"], "not a git repository")
+    if not root:
+        abort("not a git work tree")
+    root = root.removesuffix(b"\n")
+    tracked = git(
+        ["ls-files", "--stage", "-z", "--full-name", "--", root or b"."],
+        "could not list tracked files",
+    )
     records = tracked.split(b"\0")
     records.pop()
     if not records:
         return
-    names = b"\0".join(record.partition(b"\t")[2] for record in records)
+    prefix = root.rstrip(b"/") + b"/" if root else b""
+    names = b"\0".join(prefix + record.partition(b"\t")[2] for record in records)
     attributes = git(
         ["check-attr", "--cached", "-z", "filter", "--stdin"],
         "could not check Git attributes",
@@ -126,13 +132,15 @@ def tracked_files():
     if len(fields) != 3 * len(records) + 1:
         abort("incomplete Git attributes")
     for record, name, value in zip(records, fields[::3], fields[2::3]):
-        git_crypt = value == b"git-crypt" or value.startswith(b"git-crypt-")
-        attributes_file = name == b".gitattributes" or name.endswith(b"/.gitattributes")
-        if not git_crypt and not attributes_file and not name.endswith(b".ejson"):
-            continue
         metadata, _, path = record.partition(b"\t")
+        if name != prefix + path:
+            abort("inconsistent Git attributes")
+        git_crypt = value == b"git-crypt" or value.startswith(b"git-crypt-")
+        attributes_file = path == b".gitattributes" or path.endswith(b"/.gitattributes")
+        if not git_crypt and not attributes_file and not path.endswith(b".ejson"):
+            continue
         mode, oid, stage = metadata.split()
-        if stage != b"0" or name != path:
+        if stage != b"0":
             abort("inconsistent Git index")
         if mode not in (b"100644", b"100755"):
             oid = None
